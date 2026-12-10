@@ -105,11 +105,16 @@ func (a *App) Run() {
 		return
 	}
 
-	startingBlockHeight := currentBlock.Height - uint64(a.p.MaxBlockRange)
+	// Resume from the persisted cursor. Rewinding it to currentBlock.Height-MaxBlockRange on every
+	// start silently skips every block between the last load and that window, leaving a permanent
+	// hole in the index (accounts created while the service was down are never indexed again).
+	loadedBlockHeight, err := a.DB.GetLoadedBlockHeight()
+	if err != nil || loadedBlockHeight == 0 || loadedBlockHeight > currentBlock.Height {
+		loadedBlockHeight = currentBlock.Height - uint64(a.p.MaxBlockRange)
+		a.DB.UpdateLoadedBlockHeight(loadedBlockHeight)
+	}
 
-	a.DB.UpdateLoadedBlockHeight(startingBlockHeight)
-
-	log.Debug().Msgf("Current block from server %v", currentBlock.Height)
+	log.Info().Msgf("Current block from server %v, resuming incremental load from %v", currentBlock.Height, loadedBlockHeight)
 
 	// start up process to handle addresses that are put in addressChan channel
 	ProcessAddressChannels(ctx,
@@ -258,13 +263,12 @@ func (a *App) incrementalLoad(addressChan chan []flow.Address) {
 	log.Info().Msgf("Inc Finish Load, %f sec, from: %d to: %d, loaded %d", duration.Seconds(), loadedBlkHeight, synchToBlockHeight, synchToBlockHeight-loadedBlkHeight)
 
 	currentBlockHeight, _ := a.flowClient.GetCurrentBlockHeight()
-	// check if processing events took too long to wait for another interval and run an extra incremental load
+	// The loader walks the full range in 250-block chunks and persists progress after each chunk, so a
+	// backlog is caught up on the following ticks. Jumping the cursor to currentBlockHeight-MaxBlockRange
+	// here would skip the backlog instead of loading it.
 	newBlockRange := currentBlockHeight - synchToBlockHeight
 	if newBlockRange > uint64(a.p.WaitNumBlocks) {
-		refreshBlock := currentBlockHeight - uint64(a.p.MaxBlockRange)
-		log.Warn().Msgf("Inc load is lagging, running incremental at %d, %d blocks", refreshBlock, newBlockRange)
-		synchToBlockHeight, _ = a.dataLoader.RunIncAddressesLoader(addressChan, refreshBlock, currentBlockHeight)
-		a.DB.UpdateLoadedBlockHeight(synchToBlockHeight)
+		log.Warn().Msgf("Inc load is lagging by %d blocks, will continue catching up on the next tick", newBlockRange)
 	}
 }
 

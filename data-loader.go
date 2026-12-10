@@ -96,22 +96,41 @@ func convertAddresses(addresses []flow.Address) []cadence.Value {
 	return accounts
 }
 
+// maxEventRange is the largest block range an access node answers an event query for. Flow rejects
+// event range queries wider than 250 blocks, so the incremental walk is chunked to that size.
+const maxEventRange uint64 = 250
+
 func (s *DataLoader) RunIncAddressesLoader(addressChan chan []flow.Address, blockHeight uint64, endBlockHeight uint64) (uint64, error) {
-	accountAddresses, synchedBlockHeight, err := s.fa.GetAddressesFromBlockEvents(s.config.AllFlowUrls, blockHeight, endBlockHeight)
-	if err != nil {
-		return blockHeight, err
+	lastProcessedHeight := blockHeight
+
+	for start := blockHeight; start <= endBlockHeight; {
+		end := start + maxEventRange - 1
+		if end > endBlockHeight {
+			end = endBlockHeight
+		}
+
+		accountAddresses, _, err := s.fa.GetAddressesFromBlockEvents(s.config.AllFlowUrls, start, end)
+		if err != nil {
+			return lastProcessedHeight, err
+		}
+
+		if len(accountAddresses) > 0 {
+			addrs := uniqueToFlowAddress(accountAddresses)
+			log.Debug().Msgf("Inc addressChan: Before adding to channel, %d addresses, blocks %v-%v", len(accountAddresses), start, end)
+
+			addressChan <- addrs
+
+			log.Debug().Msgf("Inc addressChan: After found %d addresses, blocks %v-%v", len(accountAddresses), start, end)
+		}
+
+		lastProcessedHeight = end
+		// Persist per chunk so a restart resumes here instead of re-walking (or skipping) the range.
+		s.DB.UpdateLoadedBlockHeight(end)
+
+		start = end + 1
 	}
 
-	if len(accountAddresses) > 0 {
-		addrs := uniqueToFlowAddress(accountAddresses)
-		log.Debug().Msgf("Inc addressChan: Before adding to channel, %d addresses, at %v", len(accountAddresses), synchedBlockHeight)
-
-		addressChan <- addrs
-
-		log.Debug().Msgf("Inc addressChan: After found %d addresses, at %v", len(accountAddresses), synchedBlockHeight)
-	}
-
-	return synchedBlockHeight, err
+	return lastProcessedHeight, nil
 }
 
 func uniqueToFlowAddress(addresses []string) []flow.Address {
